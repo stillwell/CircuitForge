@@ -1,4 +1,4 @@
-include README.md LICENSE AUTHORS SECURITY.md requirements.txt
+include README.md LICENSE AUTHORS SECURITY.md THIRD_PARTY_NOTICES.md requirements.txt requirements-server.txt requirements-gui.txt
 recursive-include images *.png
 recursive-include circuitforge/_resources *.png
 recursive-include circuitforge/libs *.json

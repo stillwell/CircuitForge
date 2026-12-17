@@ -1,0 +1,6 @@
+# REST API (run_cloud.py) and web portal (run_web.py).
+# Same as: pip install "circuitforge[server]"
+-r requirements.txt
+flask>=2.2
+flask-cors>=3.0
+gunicorn>=21.2

@@ -17,11 +17,32 @@ _SEARCH_PATHS = [
 ]
 
 
+def _safe_name(name):
+    """A bare file name: no directory parts, no '..', no NUL."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name or ".." in name:
+        return False
+    if os.path.isabs(name) or os.path.basename(name) != name:
+        return False
+    return True
+
+
 def path(name):
-    """Return the absolute path of resource `name`, or None if missing."""
+    """Return the absolute path of resource `name`, or None if missing.
+
+    Only bare file names are accepted; anything with a path separator or
+    '..' returns None, and the result is checked to stay inside the
+    resource directory it was found in.
+    """
+    if not _safe_name(name):
+        return None
     for d in _SEARCH_PATHS:
-        p = os.path.abspath(os.path.join(d, name))
-        if os.path.exists(p):
+        base = os.path.realpath(d)
+        p = os.path.realpath(os.path.join(base, name))
+        if os.path.dirname(p) != base:
+            continue
+        if os.path.isfile(p):
             return p
     return None
 

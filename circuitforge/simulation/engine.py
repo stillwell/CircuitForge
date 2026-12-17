@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Any, Optional
 import numpy as np
 
-from .dc import dc_operating_point, dc_sweep
+from .dc import dc_operating_point, dc_operating_point_info, dc_sweep
 from .ac import ac_analysis
 from .transient import transient_analysis
 
@@ -31,8 +31,8 @@ class Simulator:
         self.netlist = netlist
 
     def op(self):
-        op = dc_operating_point(self.netlist)
-        return SimulationResult(analysis="op", operating_point=op)
+        op, info = dc_operating_point_info(self.netlist)
+        return SimulationResult(analysis="op", operating_point=op, meta={"convergence": info})
 
     def dc(self, source_ref, start, stop, step):
         xs, ops = dc_sweep(self.netlist, source_ref, start, stop, step)

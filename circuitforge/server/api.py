@@ -30,24 +30,36 @@ import os
 import tempfile
 import zipfile
 
-from flask import Flask, request, jsonify, send_file, g
+from flask import Flask, request, jsonify, send_file, g, abort
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
 
 from circuitforge import __version__
-from .auth import (encode, decode, require_auth, issue_token_pair,
-                   load_users, save_users, verify_password, create_user)
+from .auth import (encode, decode, require_auth, require_auth_allow_password_change,
+                   issue_token_pair, load_users, save_users, verify_password,
+                   create_user, validate_new_user, ensure_admin_user, set_password,
+                   MIN_PASSWORD_LENGTH)
+from .security import (resolve_secret, max_content_length, LimitError,
+                       check_tran, check_dc, check_ac, LoginThrottle)
+
+
+class BadRequest(ValueError):
+    """Client error with a message that is safe to return (HTTP 400)."""
 
 
 def create_app(config=None):
     app = Flask(__name__)
-    app.config["JWT_SECRET"] = os.environ.get(
-        "CIRCUITFORGE_JWT_SECRET", "dev-secret-please-override")
     app.config["JWT_TTL_SECONDS"] = int(os.environ.get(
         "CIRCUITFORGE_TOKEN_TTL", 3600))
     app.config["ALLOWED_ORIGINS"] = os.environ.get(
         "CIRCUITFORGE_ALLOWED_ORIGINS", "*")
+    app.config["MAX_CONTENT_LENGTH"] = max_content_length()
     if config:
         app.config.update(config)
+    # Refuses to start in production without a real secret.
+    app.config["JWT_SECRET"] = resolve_secret(
+        "CIRCUITFORGE_JWT_SECRET", app.config, "JWT_SECRET", app.logger)
+    app.extensions["cf_login_throttle"] = LoginThrottle()
     CORS(app, origins=app.config["ALLOWED_ORIGINS"])
     _register_routes(app)
     _ensure_default_user(app)
@@ -55,21 +67,85 @@ def create_app(config=None):
 
 
 def _ensure_default_user(app):
-    users = load_users()
-    if not users:
-        users["admin"] = create_user("admin", "admin", role="admin")
-        save_users(users)
-        app.logger.warning(
-            "Created default admin user with password 'admin'. "
-            "CHANGE THIS via POST /api/v1/auth/register.")
+    ensure_admin_user(logger=app.logger)
+
+
+def _body():
+    """JSON object body, or 400."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise BadRequest("request body must be a JSON object")
+    return body
+
+
+def _field(body, name, default=None, required=True):
+    if name not in body or body[name] is None or body[name] == "":
+        if required and default is None:
+            raise BadRequest(f"missing field: {name}")
+        return default
+    return body[name]
+
+
+def _num(body, name, default=None):
+    from circuitforge.core.units import parse_value
+    v = _field(body, name, default)
+    try:
+        return parse_value(v)
+    except (ValueError, TypeError):
+        raise BadRequest(f"field {name!r} is not a number: {v!r}")
+
+
+def _parse_deck(deck):
+    if not isinstance(deck, str):
+        raise BadRequest("deck must be a string")
+    from circuitforge.simulation.spice import parse_spice
+    try:
+        nl, _ = parse_spice(deck)
+    except ValueError as e:
+        raise BadRequest(f"cannot parse deck: {e}")
+    return nl
+
+
+def _read_board(pcb_text, tmpdir):
+    from circuitforge.io import read_kicad_pcb
+    pcb_path = os.path.join(tmpdir, "in.kicad_pcb")
+    with open(pcb_path, "w", encoding="utf-8") as f:
+        f.write(pcb_text)
+    try:
+        return read_kicad_pcb(pcb_path)
+    except (ValueError, IndexError, TypeError) as e:
+        raise BadRequest(f"cannot read board: {e}")
 
 
 def _register_routes(app):
 
+    @app.errorhandler(HTTPException)
+    def _http_err(e):
+        return jsonify({"error": e.name, "message": e.description}), e.code
+
+    @app.errorhandler(BadRequest)
+    @app.errorhandler(LimitError)
+    def _bad_request(e):
+        return jsonify({"error": "Bad Request", "message": str(e)}), 400
+
     @app.errorhandler(Exception)
     def _err(e):
-        app.logger.exception("unhandled")
-        return jsonify({"error": type(e).__name__, "message": str(e)}), 500
+        if isinstance(e, HTTPException):
+            return _http_err(e)
+        app.logger.exception("unhandled error")
+        return jsonify({"error": "Internal Server Error",
+                        "message": "internal error; see the server log"}), 500
+
+    @app.before_request
+    def _size_limit():
+        # Werkzeug enforces MAX_CONTENT_LENGTH only when it parses a form
+        # (and, in newer versions, when the body is read); check the header
+        # up front so raw text and JSON bodies are covered on every version.
+        limit = app.config.get("MAX_CONTENT_LENGTH")
+        if limit and (request.content_length or 0) > limit:
+            abort(413)
+
+    throttle = app.extensions["cf_login_throttle"]
 
     # ---- health & config ----
     @app.route("/api/v1/health")
@@ -94,26 +170,47 @@ def _register_routes(app):
     @app.route("/api/v1/auth/login", methods=["POST"])
     def login():
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            body = {}
         u = body.get("username", ""); p = body.get("password", "")
+        if not isinstance(u, str) or not isinstance(p, str):
+            return jsonify({"error": "invalid credentials"}), 401
+        keys = (f"ip:{request.remote_addr}", f"user:{request.remote_addr}:{u}")
+        if throttle.blocked(*keys):
+            return jsonify({"error": "too many failed logins; try again later"}), 429
         users = load_users()
         if not verify_password(users, u, p):
+            throttle.failure(*keys)
             return jsonify({"error": "invalid credentials"}), 401
-        access, refresh = issue_token_pair(u, users[u]["role"], app.config["JWT_SECRET"])
+        throttle.success(keys[1])
+        must_change = bool(users[u].get("must_change_password"))
+        access, refresh = issue_token_pair(
+            u, users[u]["role"], app.config["JWT_SECRET"],
+            access_ttl=app.config["JWT_TTL_SECONDS"],
+            extra={"pwchange": True} if must_change else None)
         return jsonify({"access_token": access, "refresh_token": refresh,
                         "token_type": "Bearer", "username": u,
-                        "role": users[u]["role"]})
+                        "role": users[u]["role"],
+                        "must_change_password": must_change})
 
     @app.route("/api/v1/auth/refresh", methods=["POST"])
     def refresh():
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            body = {}
         try:
-            claims = decode(body.get("refresh_token", ""), app.config["JWT_SECRET"])
+            claims = decode(body.get("refresh_token", ""), app.config["JWT_SECRET"],
+                            expected_typ="refresh")
         except ValueError as e:
             return jsonify({"error": str(e)}), 401
-        if claims.get("typ") != "refresh":
-            return jsonify({"error": "not a refresh token"}), 401
-        access = encode({"sub": claims["sub"], "role": claims["role"],
-                         "typ": "access"},
+        users = load_users()
+        rec = users.get(claims.get("sub"))
+        if rec is None:
+            return jsonify({"error": "account no longer exists"}), 401
+        extra = {"typ": "access"}
+        if rec.get("must_change_password"):
+            extra["pwchange"] = True
+        access = encode(dict({"sub": claims["sub"], "role": rec["role"]}, **extra),
                         app.config["JWT_SECRET"],
                         app.config["JWT_TTL_SECONDS"])
         return jsonify({"access_token": access, "token_type": "Bearer"})
@@ -123,18 +220,42 @@ def _register_routes(app):
     def register():
         if g.claims.get("role") != "admin":
             return jsonify({"error": "admin only"}), 403
-        body = request.get_json(silent=True) or {}
+        body = _body()
         u = body.get("username", ""); p = body.get("password", "")
         role = body.get("role", "user")
-        if not u or not p:
-            return jsonify({"error": "username and password required"}), 400
+        err = validate_new_user(u, p, role)
+        if err:
+            return jsonify({"error": err}), 400
         users = load_users()
+        if u in users:
+            return jsonify({"error": f"user {u!r} already exists"}), 409
         users[u] = create_user(u, p, role=role)
         save_users(users)
-        return jsonify({"created": u, "role": role})
+        return jsonify({"created": u, "role": role}), 201
+
+    @app.route("/api/v1/auth/change-password", methods=["POST"])
+    @require_auth_allow_password_change
+    def change_password():
+        body = _body()
+        old = body.get("old_password", ""); new = body.get("new_password", "")
+        user = g.claims.get("sub")
+        users = load_users()
+        if not verify_password(users, user, old if isinstance(old, str) else ""):
+            return jsonify({"error": "old password is wrong"}), 403
+        if not isinstance(new, str) or len(new) < MIN_PASSWORD_LENGTH:
+            return jsonify({"error": f"new password must be at least "
+                                     f"{MIN_PASSWORD_LENGTH} characters"}), 400
+        if new == old:
+            return jsonify({"error": "new password must differ from the old one"}), 400
+        set_password(user, new)
+        access, refresh = issue_token_pair(user, users[user]["role"],
+                                           app.config["JWT_SECRET"],
+                                           access_ttl=app.config["JWT_TTL_SECONDS"])
+        return jsonify({"changed": True, "access_token": access,
+                        "refresh_token": refresh, "token_type": "Bearer"})
 
     @app.route("/api/v1/auth/me")
-    @require_auth
+    @require_auth_allow_password_change
     def me():
         return jsonify(g.claims)
 
@@ -171,8 +292,12 @@ def _register_routes(app):
         db = ComponentDB()
         try:
             q = request.args.get("q", "")
-            page = max(1, int(request.args.get("page", 1)))
-            page_size = min(200, max(1, int(request.args.get("page_size", 50))))
+            try:
+                page = max(1, int(request.args.get("page", 1)))
+                page_size = min(200, max(1, int(request.args.get("page_size", 50))))
+            except ValueError:
+                raise BadRequest("page and page_size must be integers")
+            page = min(page, 100_000)
             offset = (page - 1) * page_size
             results = db.search(q,
                                 source=request.args.get("source"),
@@ -232,12 +357,18 @@ def _register_routes(app):
         if g.claims.get("role") != "admin":
             return jsonify({"error": "admin only"}), 403
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            raise BadRequest("request body must be a JSON object")
         src = body.get("source", "local")
         limit = body.get("limit")
         clear = bool(body.get("clear"))
         from circuitforge.database import ComponentDB, get_loader
+        try:
+            loader_cls = get_loader(str(src))
+        except Exception:
+            raise BadRequest(f"unknown source {src!r}")
         with ComponentDB() as db:
-            loader = get_loader(src)()
+            loader = loader_cls()
             if not loader.is_available():
                 return jsonify({"error": f"loader {src} not configured"}), 400
             if clear:
@@ -245,7 +376,8 @@ def _register_routes(app):
             try:
                 added, updated = loader.sync(db, limit=limit)
             except Exception as e:
-                return jsonify({"error": str(e), "type": type(e).__name__}), 500
+                app.logger.exception("library sync failed")
+                return jsonify({"error": "sync failed", "type": type(e).__name__}), 500
             return jsonify({"source": src, "added": added,
                             "updated": updated, "total": db.count(src)})
 
@@ -254,51 +386,45 @@ def _register_routes(app):
     @require_auth
     def sim_op():
         deck = _extract_deck()
-        from circuitforge.simulation.spice import parse_spice
         from circuitforge.simulation import dc_operating_point
-        nl, _ = parse_spice(deck)
-        op = dc_operating_point(nl)
-        return jsonify({"analysis": "op", "operating_point": op})
+        nl = _parse_deck(deck)
+        op = _simulate(lambda: dc_operating_point(nl))
+        return jsonify({"analysis": "op", "operating_point": op,
+                        "warnings": list(getattr(nl, "warnings", []))})
 
     @app.route("/api/v1/simulate/dc", methods=["POST"])
     @require_auth
     def sim_dc():
-        body = request.get_json(force=True)
-        from circuitforge.simulation.spice import parse_spice
+        body = _body()
         from circuitforge.simulation import Simulator
-        from circuitforge.core.units import parse_value
-        nl, _ = parse_spice(body["deck"])
-        r = Simulator(nl).dc(body["source"],
-                             parse_value(body["start"]),
-                             parse_value(body["stop"]),
-                             parse_value(body["step"]))
-        return jsonify(_result_to_json(r))
+        source = _field(body, "source")
+        start, stop, step = check_dc(_num(body, "start"), _num(body, "stop"),
+                                     _num(body, "step"))
+        nl = _parse_deck(_field(body, "deck"))
+        r = _simulate(lambda: Simulator(nl).dc(source, start, stop, step))
+        return jsonify(_result_to_json(r, nl))
 
     @app.route("/api/v1/simulate/ac", methods=["POST"])
     @require_auth
     def sim_ac():
-        body = request.get_json(force=True)
-        from circuitforge.simulation.spice import parse_spice
+        body = _body()
         from circuitforge.simulation import Simulator
-        from circuitforge.core.units import parse_value
-        nl, _ = parse_spice(body["deck"])
-        r = Simulator(nl).ac(parse_value(body["fstart"]),
-                             parse_value(body["fstop"]),
-                             int(body.get("ppd", 20)))
-        return jsonify(_result_to_json(r))
+        fstart, fstop, ppd = check_ac(_num(body, "fstart"), _num(body, "fstop"),
+                                      body.get("ppd", 20))
+        nl = _parse_deck(_field(body, "deck"))
+        r = _simulate(lambda: Simulator(nl).ac(fstart, fstop, ppd))
+        return jsonify(_result_to_json(r, nl))
 
     @app.route("/api/v1/simulate/tran", methods=["POST"])
     @require_auth
     def sim_tran():
-        body = request.get_json(force=True)
-        from circuitforge.simulation.spice import parse_spice
+        body = _body()
         from circuitforge.simulation import Simulator
-        from circuitforge.core.units import parse_value
-        nl, _ = parse_spice(body["deck"])
-        r = Simulator(nl).tran(parse_value(body["tstop"]),
-                               parse_value(body["dt"]),
-                               parse_value(body.get("tstart", "0")))
-        return jsonify(_result_to_json(r))
+        tstop, dt, tstart = check_tran(_num(body, "tstop"), _num(body, "dt"),
+                                       _num(body, "tstart", default="0"))
+        nl = _parse_deck(_field(body, "deck"))
+        r = _simulate(lambda: Simulator(nl).tran(tstop, dt, tstart))
+        return jsonify(_result_to_json(r, nl))
 
     # ---- format I/O ----
     @app.route("/api/v1/pcb/gerber", methods=["POST"])
@@ -307,10 +433,7 @@ def _register_routes(app):
         from circuitforge.io import read_kicad_pcb, write_gerber_set
         pcb_text = _extract_deck()
         with tempfile.TemporaryDirectory() as d:
-            pcb_path = os.path.join(d, "in.kicad_pcb")
-            with open(pcb_path, "w") as f:
-                f.write(pcb_text)
-            board = read_kicad_pcb(pcb_path)
+            board = _read_board(pcb_text, d)
             gbr_dir = os.path.join(d, "gerbers")
             paths = write_gerber_set(board, gbr_dir)
             buf = io.BytesIO()
@@ -327,10 +450,7 @@ def _register_routes(app):
         from circuitforge.io import read_kicad_pcb, write_excellon
         pcb_text = _extract_deck()
         with tempfile.TemporaryDirectory() as d:
-            pcb_path = os.path.join(d, "in.kicad_pcb")
-            with open(pcb_path, "w") as f:
-                f.write(pcb_text)
-            board = read_kicad_pcb(pcb_path)
+            board = _read_board(pcb_text, d)
             drl_path = os.path.join(d, "out.drl")
             write_excellon(board, drl_path)
             return send_file(drl_path, mimetype="text/plain",
@@ -343,10 +463,7 @@ def _register_routes(app):
         from circuitforge.pcb import DRC
         pcb_text = _extract_deck()
         with tempfile.TemporaryDirectory() as d:
-            pcb_path = os.path.join(d, "in.kicad_pcb")
-            with open(pcb_path, "w") as f:
-                f.write(pcb_text)
-            board = read_kicad_pcb(pcb_path)
+            board = _read_board(pcb_text, d)
             violations = DRC().run(board)
             return jsonify({
                 "violations": [
@@ -375,14 +492,29 @@ def _lib_entry(e):
 def _extract_deck():
     """Accept body as text/plain, application/x-spice, or JSON with 'deck' key."""
     if request.is_json:
-        body = request.get_json(silent=True) or {}
-        return body.get("deck", "")
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise BadRequest("request body must be a JSON object")
+        deck = body.get("deck")
+        if not isinstance(deck, str) or not deck:
+            raise BadRequest("missing field: deck")
+        return deck
     return request.get_data(as_text=True)
 
 
-def _result_to_json(result):
+def _simulate(fn):
+    """Run a simulation; numeric failures become 400s with their message."""
+    try:
+        return fn()
+    except (ValueError, ArithmeticError) as e:
+        raise BadRequest(f"simulation failed: {e}")
+
+
+def _result_to_json(result, nl=None):
     out = {"analysis": result.analysis,
            "meta": result.meta or {}}
+    if nl is not None:
+        out["warnings"] = list(getattr(nl, "warnings", []))
     if result.independent is not None:
         out["x"] = list(map(float, result.independent.real
                             if hasattr(result.independent, "real")
@@ -409,21 +541,33 @@ def _read_public_url():
                        os.path.join(os.path.dirname(__file__), "..", "..", "data"))
     path = os.path.join(p, "ngrok_public_url.txt")
     if os.path.exists(path):
-        return open(path).read().strip()
+        with open(path) as f:
+            return f.read().strip()
     return None
 
 
 # ----------------------------------------------------------------------
 
-def run(host="0.0.0.0", port=8080, debug=False):
-    """Convenience: launch the API directly (uses Flask dev server)."""
-    app = create_app()
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def run(host="127.0.0.1", port=8080, debug=False):
+    """Convenience: launch the API directly (uses the Flask dev server).
+
+    The interactive debugger is only ever enabled on a loopback address.
+    """
+    if debug and host not in _LOCAL_HOSTS:
+        import sys
+        print(f"Refusing to enable the debugger on {host}; running without it.",
+              file=sys.stderr)
+        debug = False
+    app = create_app({"DEV": True} if debug else None)
     app.run(host=host, port=port, debug=debug)
 
 
 if __name__ == "__main__":
     import sys
     port = int(os.environ.get("PORT", "8080"))
-    host = os.environ.get("HOST", "0.0.0.0")
+    host = os.environ.get("HOST", "127.0.0.1")
     run(host=host, port=port,
         debug="--debug" in sys.argv)

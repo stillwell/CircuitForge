@@ -24,7 +24,9 @@ class Footprint:
         return None
 
 
-def _smd_two_pad(name, w, h, pitch):
+def _smd_two_pad(name, w, h, gap):
+    """Two rectangular pads of w x h with `gap` mm of space between them."""
+    pitch = gap + w                     # centre-to-centre distance
     fp = Footprint(name=name, description=f"SMD two-pad {name}",
                    courtyard_w=pitch + w + 0.5, courtyard_h=h + 0.5,
                    attribute="smd")
@@ -105,7 +107,7 @@ class FootprintLibrary:
         self._load_default()
 
     def _load_default(self):
-        # SMD two-terminal: resistors & non-polar caps
+        # SMD two-terminal: resistors & non-polar caps — (pad w, pad h, gap)
         for size, dims in {
             "R_0402": (0.5, 0.55, 0.55),
             "R_0603": (0.85, 0.95, 0.85),

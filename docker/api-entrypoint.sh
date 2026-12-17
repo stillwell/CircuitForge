@@ -7,7 +7,8 @@ case "${1:-api}" in
     exec python /opt/circuitforge/run_cloud.py "${@:2}"
     ;;
   web)
-    exec python /opt/circuitforge/run_web.py "${@:2}"
+    # Production web portal under Gunicorn (never the Flask dev server).
+    exec python /opt/circuitforge/run_web.py --prod "${@:2}"
     ;;
   cli)
     exec python -m circuitforge.cli "${@:2}"

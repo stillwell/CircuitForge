@@ -32,7 +32,7 @@ class StampingContext:
     """
 
     __slots__ = ("G", "B", "C", "D", "I", "E", "_node_map", "_next_extra",
-                 "n_nodes", "n_extra", "complex_mode")
+                 "n_nodes", "n_extra", "complex_mode", "_extra_by_ref")
 
     def __init__(self, n_nodes, n_extra, node_map, complex_mode=False):
         dtype = complex if complex_mode else float
@@ -48,6 +48,33 @@ class StampingContext:
         self._node_map = node_map
         self._next_extra = n_nodes
         self.complex_mode = complex_mode
+        self._extra_by_ref = {}
+
+    def copy(self):
+        """A copy of this context (matrix and right-hand side), so a fixed
+        linear part can be stamped once and reused for every Newton
+        iteration."""
+        c = StampingContext.__new__(StampingContext)
+        c.n_nodes = self.n_nodes
+        c.n_extra = self.n_extra
+        c.G = self.G.copy()
+        c.B = c.C = c.D = c.G
+        c.I = self.I.copy()
+        c.E = c.I
+        c._node_map = self._node_map
+        c._next_extra = self._next_extra
+        c.complex_mode = self.complex_mode
+        c._extra_by_ref = self._extra_by_ref
+        return c
+
+    def extra_row(self, ref):
+        """Row of the first auxiliary current of the component named `ref`
+        (case-insensitive), e.g. the branch current of a voltage source that
+        a CCVS or CCCS senses. Raises KeyError if there is none."""
+        k = self._extra_by_ref.get(str(ref).upper())
+        if k is None:
+            raise KeyError(ref)
+        return k
 
     def node(self, name):
         """Return matrix row index for a net name, or None for ground."""
@@ -118,12 +145,39 @@ class MNABuilder:
         self.n_extra = netlist.count_extra_currents()
         # reverse map for results
         self.index_to_node = {v: k for k, v in self.node_map.items()}
+        # Each component owns a fixed block of auxiliary-current rows. Giving
+        # every component the same rows on every build keeps devices that
+        # cache their row (voltage sources, inductors) and devices that ask
+        # for a fresh row each time (VCVS, op-amps) from ever colliding.
+        self._extra_base = {}
+        self._extra_by_ref = {}
+        k = self.n_nodes
+        for comp in netlist.components:
+            self._extra_base[id(comp)] = k
+            n = comp.num_extra_currents()
+            if n and comp.ref:
+                self._extra_by_ref.setdefault(str(comp.ref).upper(), k)
+            k += n
 
-    def build(self, complex_mode=False, callback=None):
-        """Build (and return) the MNA system. `callback(ctx, component)` lets
-        callers override stamping (used for transient & AC)."""
+    def new_context(self, complex_mode=False):
         ctx = StampingContext(self.n_nodes, self.n_extra, self.node_map, complex_mode)
+        ctx._extra_by_ref = self._extra_by_ref
+        return ctx
+
+    def stamp_one(self, ctx, comp, fn):
+        """Run fn() (which stamps `comp` into ctx) with comp's own rows."""
+        ctx._next_extra = self._extra_base.get(id(comp), ctx._next_extra)
+        fn()
+
+    def build(self, complex_mode=False, callback=None, only=None):
+        """Build (and return) the MNA system. `callback(ctx, component)` lets
+        callers override stamping (used for transient & AC). `only`, if
+        given, is a predicate choosing which components to stamp."""
+        ctx = self.new_context(complex_mode)
         for comp in self.netlist.components:
+            if only is not None and not only(comp):
+                continue
+            ctx._next_extra = self._extra_base[id(comp)]
             if callback is not None:
                 callback(ctx, comp)
             else:

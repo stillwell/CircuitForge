@@ -127,8 +127,7 @@ class Inductor(Component):
     def stamp(self, ctx):
         a = ctx.node(self.pins[0].net)
         b = ctx.node(self.pins[1].net)
-        if not hasattr(self, "_k"):
-            self._k = ctx.alloc_extra()
+        self._k = ctx.alloc_extra()
         ctx.stamp_voltage_source(a, b, 0.0, self._k)
 
     def stamp_ac(self, ctx, omega):
@@ -149,8 +148,7 @@ class Inductor(Component):
     def stamp_transient_method(self, ctx, dt, prev_sol, method):
         a = ctx.node(self.pins[0].net)
         b = ctx.node(self.pins[1].net)
-        if self._k is None:
-            self._k = ctx.alloc_extra()
+        self._k = ctx.alloc_extra()
         k = self._k
         L = self.inductance
         # V_a - V_b - (L/dt) * I = -(L/dt) * I_prev

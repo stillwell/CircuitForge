@@ -38,19 +38,30 @@ def export_pcb_svg(board, path):
     # pads + footprint silk
     for fpi in board.placements:
         for pad in fpi.footprint.pads:
-            px = fpi.x + pad.x; py = fpi.y + pad.y
-            if pad.shape.value == "circle":
-                out.append(f'<circle cx="{px}" cy="{py}" r="{pad.width / 2}" '
-                           f'fill="#dddd00"/>')
+            if hasattr(fpi, "pad_shape"):
+                shp = fpi.pad_shape(pad)
+                px, py = fpi.pad_world(pad)
             else:
-                out.append(f'<rect x="{px - pad.width / 2}" y="{py - pad.height / 2}" '
-                           f'width="{pad.width}" height="{pad.height}" '
-                           f'fill="#dddd00"/>')
+                from circuitforge.pcb.geometry import pad_shape
+                px, py = fpi.x + pad.x, fpi.y + pad.y
+                shp = pad_shape(px, py, pad.width, pad.height, pad.shape, pad.rotation)
+            if len(shp.pts) == 1:
+                out.append(f'<circle cx="{px}" cy="{py}" r="{shp.r}" fill="#dddd00"/>')
+            elif len(shp.pts) == 2:
+                (x1, y1), (x2, y2) = shp.pts
+                out.append(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" '
+                           f'stroke="#dddd00" stroke-width="{2 * shp.r}" '
+                           f'stroke-linecap="round"/>')
+            else:
+                pts = " ".join(f"{x:.4f},{y:.4f}" for x, y in shp.pts)
+                out.append(f'<polygon points="{pts}" fill="#dddd00"/>')
             if pad.is_through_hole:
                 out.append(f'<circle cx="{px}" cy="{py}" r="{pad.drill_diameter / 2}" '
                            f'fill="#222"/>')
+        ref = (str(fpi.ref).replace("&", "&amp;").replace("<", "&lt;")
+               .replace(">", "&gt;"))
         out.append(f'<text x="{fpi.x}" y="{fpi.y - fpi.footprint.courtyard_h / 2 - 0.5}" '
-                   f'font-size="1.0" fill="white" text-anchor="middle">{fpi.ref}</text>')
+                   f'font-size="1.0" fill="white" text-anchor="middle">{ref}</text>')
 
     # vias
     for v in board.vias:

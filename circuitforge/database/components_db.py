@@ -41,12 +41,17 @@ sync_log
 import json
 import os
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Optional, Iterable, List, Dict, Any
 
 
 SCHEMA_VERSION = 1
+
+# {(realpath of db, source or "__all__"): (count, unix time)} — see cached_count
+_COUNT_CACHE = {}
+_COUNT_CACHE_LOCK = threading.Lock()
 
 
 def default_db_path():
@@ -272,6 +277,7 @@ class ComponentDB:
             added += a; updated += u
             if progress:
                 progress(added + updated)
+        self.invalidate_count_cache()
         # Rebuild FTS index after bulk load
         if self.fts_available:
             self.conn.execute("INSERT INTO components_fts(components_fts) VALUES ('rebuild')")
@@ -308,49 +314,41 @@ class ComponentDB:
     def search(self, query="", source=None, category=None, package=None,
                manufacturer=None, limit=50, offset=0):
         """Search the catalogue. Combines FTS for `query` with structured
-        SQL filters for source/category/package/manufacturer."""
+        SQL filters for source/category/package/manufacturer.
+
+        With FTS the match, the filters, the rank ordering and the paging
+        all run in one JOIN query, so the number of bound variables stays
+        constant however deep the page is.
+        """
+        limit = max(0, int(limit))
+        offset = max(0, int(offset))
         clauses, args = [], []
-        fts_ids = None
-        if query and self.fts_available:
-            # First pass: pull a generous superset of FTS-matching IDs, then
-            # apply structured filters in the second pass. We multiply the
-            # caller's limit so structured filters don't starve.
-            fts_limit = (limit + offset) * 10 + 200
-            fts_rows = self.conn.execute(
-                "SELECT rowid FROM components_fts WHERE components_fts MATCH ? "
-                "ORDER BY rank LIMIT ?",
-                (self._fts_escape(query), fts_limit)).fetchall()
-            fts_ids = [r["rowid"] for r in fts_rows]
-            if not fts_ids:
-                return []
-            placeholders = ",".join("?" for _ in fts_ids)
-            clauses.append(f"id IN ({placeholders})")
-            args.extend(fts_ids)
-        elif query:
+        use_fts = bool(query) and self.fts_available
+        if query and not use_fts:
             # No FTS — fall back to LIKE.
             q = f"%{query}%"
             clauses.append(
-                "(name LIKE ? OR mpn LIKE ? OR manufacturer LIKE ? OR description LIKE ?)")
+                "(c.name LIKE ? OR c.mpn LIKE ? OR c.manufacturer LIKE ? "
+                "OR c.description LIKE ?)")
             args.extend([q, q, q, q])
-        if source:        clauses.append("source = ?");        args.append(source)
-        if category:      clauses.append("category LIKE ?");   args.append(f"%{category}%")
-        if package:       clauses.append("package = ?");       args.append(package)
-        if manufacturer:  clauses.append("manufacturer = ?");  args.append(manufacturer)
-        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        if source:        clauses.append("c.source = ?");        args.append(source)
+        if category:      clauses.append("c.category LIKE ?");   args.append(f"%{category}%")
+        if package:       clauses.append("c.package = ?");       args.append(package)
+        if manufacturer:  clauses.append("c.manufacturer = ?");  args.append(manufacturer)
 
-        if fts_ids:
-            # Preserve FTS rank order by joining on a temporary case expression
-            order_case = "CASE id " + " ".join(
-                f"WHEN {fid} THEN {i}" for i, fid in enumerate(fts_ids)
-            ) + " END"
+        if use_fts:
+            where = " AND ".join(["components_fts MATCH ?"] + clauses)
             rows = self.conn.execute(
-                f"SELECT * FROM components {where} "
-                f"ORDER BY {order_case} LIMIT ? OFFSET ?",
-                args + [limit, offset]).fetchall()
+                "SELECT c.* FROM components_fts "
+                "JOIN components AS c ON c.id = components_fts.rowid "
+                f"WHERE {where} "
+                "ORDER BY components_fts.rank, c.id LIMIT ? OFFSET ?",
+                [self._fts_escape(query)] + args + [limit, offset]).fetchall()
         else:
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             rows = self.conn.execute(
-                f"SELECT * FROM components {where} "
-                f"ORDER BY stock DESC, name ASC LIMIT ? OFFSET ?",
+                f"SELECT c.* FROM components AS c {where} "
+                f"ORDER BY c.stock DESC, c.name ASC LIMIT ? OFFSET ?",
                 args + [limit, offset]).fetchall()
         return [ComponentRecord.from_row(r) for r in rows]
 
@@ -377,27 +375,36 @@ class ComponentDB:
             row = self.conn.execute("SELECT COUNT(*) AS n FROM components").fetchone()
         return row["n"]
 
-    # Per-process count cache. SELECT COUNT(*) on a 4M-row table takes ~700 ms;
-    # on a per-source filtered count it can be ~3 s. We cache for the lifetime
-    # of the DB instance (or a TTL) since the count only changes on sync.
-    _count_cache = None
-    _count_cache_t = 0
+    # Per-process count cache, shared by every ComponentDB instance (the web
+    # portal opens one per request). SELECT COUNT(*) on a 4M-row table takes
+    # ~700 ms; a per-source filtered count can take ~3 s. The count only
+    # changes on sync, so a short TTL is fine.
+
+    def _count_key(self, source):
+        try:
+            path = os.path.realpath(self.path)
+        except (TypeError, ValueError):
+            path = str(self.path)
+        return (path, source or "__all__")
 
     def cached_count(self, source=None, ttl_seconds=300):
         """COUNT(*) cached for `ttl_seconds`. Use this for paginator headers."""
-        key = source or "__all__"
-        cache = self._count_cache or {}
+        key = self._count_key(source)
         now = time.time()
-        entry = cache.get(key)
+        with _COUNT_CACHE_LOCK:
+            entry = _COUNT_CACHE.get(key)
         if entry is not None and now - entry[1] < ttl_seconds:
             return entry[0]
         n = self.count(source=source)
-        cache[key] = (n, now)
-        self._count_cache = cache
+        with _COUNT_CACHE_LOCK:
+            _COUNT_CACHE[key] = (n, now)
         return n
 
     def invalidate_count_cache(self):
-        self._count_cache = None
+        path = self._count_key(None)[0]
+        with _COUNT_CACHE_LOCK:
+            for k in [k for k in _COUNT_CACHE if k[0] == path]:
+                del _COUNT_CACHE[k]
 
     def fast_count_estimate(self):
         """Cheap approximation: returns sqlite_sequence.seq for `components`,
@@ -440,6 +447,7 @@ class ComponentDB:
     def clear_source(self, source):
         with self.conn:
             self.conn.execute("DELETE FROM components WHERE source=?", (source,))
+        self.invalidate_count_cache()
 
     @staticmethod
     def _fts_escape(q):

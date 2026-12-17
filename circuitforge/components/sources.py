@@ -29,15 +29,13 @@ class VoltageSource(Component):
     def stamp(self, ctx):
         a = ctx.node(self.pins[0].net)
         b = ctx.node(self.pins[1].net)
-        if not hasattr(self, "_k") or self._k is None:
-            self._k = ctx.alloc_extra()
+        self._k = ctx.alloc_extra()
         ctx.stamp_voltage_source(a, b, self._value_at(0.0), self._k)
 
     def stamp_ac(self, ctx, omega):
         a = ctx.node(self.pins[0].net)
         b = ctx.node(self.pins[1].net)
-        if not hasattr(self, "_k") or self._k is None:
-            self._k = ctx.alloc_extra()
+        self._k = ctx.alloc_extra()
         v = self.ac_magnitude * complex(math.cos(math.radians(self.ac_phase)),
                                         math.sin(math.radians(self.ac_phase)))
         ctx.stamp_voltage_source(a, b, v, self._k)
@@ -49,8 +47,7 @@ class VoltageSource(Component):
     def stamp_transient(self, ctx, dt, prev):
         a = ctx.node(self.pins[0].net)
         b = ctx.node(self.pins[1].net)
-        if self._k is None:
-            self._k = ctx.alloc_extra()
+        self._k = ctx.alloc_extra()
         ctx.stamp_voltage_source(a, b, self._value_at(self._t), self._k)
 
     def update_source(self, ctx, t):
@@ -251,12 +248,37 @@ class VCCS(Component):
     stamp_transient = lambda self, ctx, dt, p: self.stamp(ctx)
 
 
+def _sense_row(ctx, dev):
+    """Branch-current row of the voltage source a CCVS/CCCS senses.
+
+    SPICE measures the sense current flowing into the source's + node,
+    through the source, and out of its - node: the same direction as the
+    MNA branch current of stamp_voltage_source().
+    """
+    if not dev.sense_source:
+        raise ValueError(f"{dev.ref}: no controlling voltage source given")
+    try:
+        return ctx.extra_row(dev.sense_source)
+    except KeyError:
+        raise ValueError(f"{dev.ref}: controlling source {dev.sense_source!r} "
+                         f"is not a voltage source in this circuit") from None
+
+
 @dataclass
 class CCVS(Component):
-    """Current-controlled voltage source. value = transresistance r_m."""
+    """Current-controlled voltage source (SPICE H):
+    V(out+) - V(out-) = r_m * I(sense_source)."""
     component_type: ComponentType = ComponentType.SOURCE
     r_m: float = 1.0
     sense_source: Optional[str] = None   # ref of V source that defines the sense current
+
+    def __post_init__(self):
+        if self.value is not None:
+            try:
+                self.r_m = float(self.value)
+            except (TypeError, ValueError):
+                pass
+        super().__post_init__()
 
     def pin_definitions(self):
         return [Pin(name="out+", number=1), Pin(name="out-", number=2)]
@@ -264,13 +286,52 @@ class CCVS(Component):
     def num_extra_currents(self):
         return 1
 
+    def stamp(self, ctx):
+        op = ctx.node(self.pins[0].net); on = ctx.node(self.pins[1].net)
+        k = ctx.alloc_extra()
+        ks = _sense_row(ctx, self)
+        if op is not None:
+            ctx.G[op, k] += 1; ctx.G[k, op] += 1
+        if on is not None:
+            ctx.G[on, k] -= 1; ctx.G[k, on] -= 1
+        ctx.G[k, ks] -= self.r_m
+
+    def stamp_ac(self, ctx, omega):
+        self.stamp(ctx)
+
+    def stamp_transient(self, ctx, dt, prev):
+        self.stamp(ctx)
+
 
 @dataclass
 class CCCS(Component):
-    """Current-controlled current source. value = beta."""
+    """Current-controlled current source (SPICE F): a current
+    beta * I(sense_source) flows from out+ through the source to out-."""
     component_type: ComponentType = ComponentType.SOURCE
     beta: float = 1.0
     sense_source: Optional[str] = None
 
+    def __post_init__(self):
+        if self.value is not None:
+            try:
+                self.beta = float(self.value)
+            except (TypeError, ValueError):
+                pass
+        super().__post_init__()
+
     def pin_definitions(self):
         return [Pin(name="out+", number=1), Pin(name="out-", number=2)]
+
+    def stamp(self, ctx):
+        op = ctx.node(self.pins[0].net); on = ctx.node(self.pins[1].net)
+        ks = _sense_row(ctx, self)
+        if op is not None:
+            ctx.G[op, ks] += self.beta
+        if on is not None:
+            ctx.G[on, ks] -= self.beta
+
+    def stamp_ac(self, ctx, omega):
+        self.stamp(ctx)
+
+    def stamp_transient(self, ctx, dt, prev):
+        self.stamp(ctx)

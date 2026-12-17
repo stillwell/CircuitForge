@@ -6,6 +6,7 @@ Gmin stepping for convergence aid.
 
 import numpy as np
 from .mna import MNABuilder
+from .newton import nonlinear_devices, solve_operating_point, ConvergenceInfo
 
 
 def _has_nonlinear(netlist):
@@ -22,39 +23,41 @@ def _solve_linear(netlist):
     return builder, sol
 
 
-def _solve_nonlinear(netlist, max_iter=100, tol=1e-6):
-    """Newton-Raphson solver for nonlinear circuits."""
-    builder = MNABuilder(netlist)
-    size = builder.n_nodes + builder.n_extra
-    x = np.zeros(size)
-    for c in netlist.components:
-        c._nr_v_prev = None
+def _linear_part(builder):
+    """Stamp everything except the nonlinear devices."""
+    return builder.build(only=lambda c: not getattr(c, "is_nonlinear", False))
 
-    for it in range(max_iter):
-        def cb(ctx, comp):
-            if getattr(comp, "is_nonlinear", False):
-                comp.stamp_nonlinear(ctx, x)
-            else:
-                comp.stamp(ctx)
-        ctx = builder.build(callback=cb)
-        try:
-            new_x = np.linalg.solve(ctx.G, ctx.I)
-        except np.linalg.LinAlgError:
-            new_x, *_ = np.linalg.lstsq(ctx.G, ctx.I, rcond=None)
-        err = np.max(np.abs(new_x - x))
-        x = new_x
-        if err < tol:
-            return builder, x, it + 1
-    return builder, x, max_iter  # didn't converge but return best guess
+
+def _solve_nonlinear(netlist, max_iter=100, tol=1e-6):
+    """Newton-Raphson with junction limiting, then gmin and source stepping
+    if plain Newton does not converge. Returns (builder, x, info)."""
+    builder = MNABuilder(netlist)
+    devices = nonlinear_devices(netlist)
+    base = _linear_part(builder)
+    x, info = solve_operating_point(builder, base, devices)
+    # One last evaluation at the solution so every device's small-signal
+    # parameters (used by AC analysis) belong to the operating point.
+    ctx = base.copy()
+    for d in devices:
+        builder.stamp_one(ctx, d, lambda d=d: d.stamp_nonlinear(ctx, x))
+    return builder, x, info
+
+
+def dc_operating_point_info(netlist):
+    """Like dc_operating_point() but also returns convergence details:
+    ({net: volts}, {"converged": bool, "iterations": int, "method": str})."""
+    if _has_nonlinear(netlist):
+        builder, sol, info = _solve_nonlinear(netlist)
+    else:
+        builder, sol = _solve_linear(netlist)
+        info = ConvergenceInfo(converged=True, iterations=1, method="linear")
+    return builder.unpack(sol), info
 
 
 def dc_operating_point(netlist):
     """Compute the DC operating point. Returns {net_name: voltage}."""
-    if _has_nonlinear(netlist):
-        builder, sol, _it = _solve_nonlinear(netlist)
-    else:
-        builder, sol = _solve_linear(netlist)
-    return builder.unpack(sol)
+    op, _info = dc_operating_point_info(netlist)
+    return op
 
 
 def dc_sweep(netlist, source_ref, start, stop, step):

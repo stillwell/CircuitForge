@@ -8,17 +8,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt ./
+COPY requirements.txt requirements-server.txt ./
 RUN pip wheel --no-cache-dir --wheel-dir=/wheels \
-        -r requirements.txt flask flask-cors gunicorn "qrcode[pil]"
+        -r requirements-server.txt "qrcode[pil]"
 
 # ----------------------------------------------------------------------
 FROM python:3.12-slim AS runtime
 
 LABEL org.opencontainers.image.title="CircuitForge"
 LABEL org.opencontainers.image.description="Open-source EDA suite — schematic, SPICE, PCB"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
 LABEL org.opencontainers.image.source="https://github.com/stillwell/circuitforge"
+LABEL org.opencontainers.image.version="0.4.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         qrencode \
@@ -38,7 +39,7 @@ RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
 
 COPY circuitforge ./circuitforge
 COPY images ./images
-COPY run_cloud.py run_web.py main.py setup.py requirements.txt README.md ./
+COPY run_cloud.py run_web.py main.py setup.py requirements.txt requirements-server.txt README.md ./
 COPY examples ./examples
 COPY docker/api-entrypoint.sh /usr/local/bin/api-entrypoint.sh
 RUN chmod +x /usr/local/bin/api-entrypoint.sh
@@ -52,5 +53,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 EXPOSE 8080 5000
 
+# Secrets are required at run time: CIRCUITFORGE_JWT_SECRET (api, web) and
+# CIRCUITFORGE_SESSION_SECRET (web). The containers refuse to start without
+# them. "api" and "web" both run under Gunicorn.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/api-entrypoint.sh"]
 CMD ["api"]
