@@ -2,8 +2,8 @@
 
 For each frequency in the sweep, we build a complex-valued MNA system using
 each component's stamp_ac() method. Capacitors stamp jωC, inductors 1/(jωL), etc.
-Nonlinear devices are linearized about the DC operating point (TODO: not yet
-auto-linearized; small-signal models are user-supplied via their stamp_ac).
+Nonlinear devices (diodes, transistors) are linearised about the DC
+operating point, which is solved first.
 """
 
 import numpy as np
@@ -36,6 +36,11 @@ def ac_analysis(netlist, freqs, sweep_type="dec"):
         freqs = np.linspace(f0, f1, int(pts))
     else:
         freqs = np.asarray(list(freqs), dtype=float)
+
+    # Linearise diodes and transistors about the operating point.
+    if any(getattr(c, "is_nonlinear", False) for c in netlist.components):
+        from .dc import dc_operating_point
+        dc_operating_point(netlist)
 
     builder = MNABuilder(netlist)
     results = {name: np.zeros(len(freqs), dtype=complex) for name in builder.node_map}

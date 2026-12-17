@@ -1,0 +1,6 @@
+# Qt desktop GUI. Same as: pip install "circuitforge[gui]"
+# One Qt binding per interpreter: PySide6 on Python 3.11+, PyQt5 before that.
+-r requirements.txt
+PyQt5>=5.15; python_version < "3.11"
+PySide6>=6.4; python_version >= "3.11"
+matplotlib>=3.5

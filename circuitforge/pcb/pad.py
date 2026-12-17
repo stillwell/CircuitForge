@@ -28,6 +28,7 @@ class Pad:
     net: Optional[str] = None
     solder_mask_margin: float = 0.05
     solder_paste_margin: float = 0.0
+    plated: bool = True            # False for non-plated (NPTH) holes
 
     @property
     def is_through_hole(self):

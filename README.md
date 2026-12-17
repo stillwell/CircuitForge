@@ -21,6 +21,36 @@ Developed by **Robert Andrew Stillwell** at [Enlightec Ltd.](https://www.enlight
 
 ---
 
+## What's new in 0.4.0
+
+- **CircuitForge Studio, a live interactive simulator in the browser.**
+  Open `/studio` in the web portal (or `circuitforge/web/static/studio/index.html`
+  straight from disk). Drag parts from the palette, wire them on a grid,
+  press Run and watch voltages, current dots and an oscilloscope update in
+  real time. About 45 parts: resistors, pots, capacitors, inductors,
+  transformers, diodes, LEDs, Zeners, NPN/PNP, N/P-MOSFETs, op-amps, a 555
+  timer, logic gates, flip-flops, a counter, a 7-segment display, switches,
+  lamps, a DC motor, meters and probes, sources (DC, AC, square, triangle,
+  sawtooth, current) and more. 19 ready-made examples, undo/redo, save and
+  open (`.cfsim.json`), SPICE netlist and PNG export, light and dark themes,
+  European (IEC) symbols.
+- **New Python simulation core for nonlinear circuits.** Diodes, BJTs,
+  MOSFETs and JFETs now take part in transient and AC analysis (they were
+  treated as open circuits before). Newton-Raphson with SPICE-style junction
+  and FET voltage limiting, gmin stepping and source stepping for hard DC
+  operating points, Zener breakdown (`BV`, `IBV`), BJT Early effect (`VAF`),
+  current-controlled sources (`H`, `F`), and transient steps that retry with
+  smaller substeps when Newton fails. `Simulator.op()` reports convergence in
+  `result.meta["convergence"]`.
+- **Security.** No default `admin`/`admin` account and no built-in secrets;
+  see [First sign-in](#first-sign-in). Fixes from the 0.3.0 review: path
+  traversal in `/images/`, upload limits, CORS, token handling.
+- **Correctness fixes.** SPICE `100N`-style unit parsing, AC sweeps, Gerber
+  solder mask/paste layers and rotation, the autorouter and DRC geometry.
+- **Lighter installs.** `requirements.txt` holds only the simulation core;
+  use `pip install .[server]` or `.[gui]` (or `requirements-server.txt`,
+  `requirements-gui.txt`) for the web portal and desktop GUI.
+
 ## What's new in 0.2.0
 
 - **Cloud-loadable component database.** New SQLite-backed catalog
@@ -69,7 +99,7 @@ Published as **`enlightec/circuitforge:0.2.0`** and **`:latest`** on
   - [Web portal](#web-portal)
 - [REST API](#rest-api)
 - [Remote Access via ngrok](#remote-access-via-ngrok)
-- [Default Credentials](#default-credentials)
+- [First sign-in](#first-sign-in)
 - [License](#license)
 
 ---
@@ -201,7 +231,7 @@ circuitforge/
 ```bash
 git clone https://github.com/stillwell/circuitforge.git
 cd circuitforge
-./install.sh                    # creates .venv, installs deps, seeds admin user
+./install.sh                    # creates .venv, installs deps, seeds the admin user
 ./install.sh --ngrok-login      # also configures ngrok for remote access
 ./install.sh --systemd          # also installs systemd --user services
 ./install.sh --no-gui           # skip PyQt
@@ -592,7 +622,7 @@ Example:
 ```bash
 TOK=$(curl -s -X POST http://localhost:8080/api/v1/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"admin"}' \
+  -d '{"username":"admin","password":"<your admin password>"}' \
   | jq -r .access_token)
 
 curl -X POST http://localhost:8080/api/v1/simulate/op \
@@ -626,22 +656,30 @@ at your tunnel. The exact same convention is used by the
 
 ---
 
-## Default Credentials
+## First sign-in
 
-On first run the API creates an `admin` user with password `admin`.
-Change it immediately:
+There is no default password. On first start the server creates an `admin`
+account:
+
+- If `CIRCUITFORGE_ADMIN_PASSWORD` is set, that becomes the admin password.
+- Otherwise a random password is generated and printed once in the server
+  log, and the portal asks you to choose a new one at first sign-in.
+
+To change a password through the API:
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/auth/register \
+curl -X POST http://localhost:8080/api/v1/auth/change-password \
   -H "Authorization: Bearer $TOK" \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"<new>","role":"admin"}'
+  -d '{"old_password":"<current>","new_password":"<new>"}'
 ```
 
 The user store is `data/users.json` (PBKDF2-HMAC-SHA256, 200k iterations,
-per-user 16-byte salt). Override the JWT secret via
-`CIRCUITFORGE_JWT_SECRET` and the session secret via
-`CIRCUITFORGE_SESSION_SECRET`.
+per-user 16-byte salt). In production the API and portal refuse to start
+until `CIRCUITFORGE_JWT_SECRET` and `CIRCUITFORGE_SESSION_SECRET` are set to
+long random values (for example `openssl rand -hex 32`). For local
+development, `CIRCUITFORGE_DEV=1` uses random per-process secrets instead.
+See [`SECURITY.md`](SECURITY.md).
 
 ---
 

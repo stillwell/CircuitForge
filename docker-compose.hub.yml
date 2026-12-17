@@ -11,8 +11,9 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - CIRCUITFORGE_JWT_SECRET=${CIRCUITFORGE_JWT_SECRET:?set me}
+      - CIRCUITFORGE_JWT_SECRET=${CIRCUITFORGE_JWT_SECRET:?set CIRCUITFORGE_JWT_SECRET (openssl rand -hex 32)}
       - CIRCUITFORGE_ALLOWED_ORIGINS=${CIRCUITFORGE_ALLOWED_ORIGINS:-*}
+      - CIRCUITFORGE_ADMIN_PASSWORD=${CIRCUITFORGE_ADMIN_PASSWORD:-}
     volumes:
       - ./data:/opt/circuitforge/data
 
@@ -24,8 +25,12 @@ services:
     ports:
       - "5000:5000"
     environment:
-      - CIRCUITFORGE_SESSION_SECRET=${CIRCUITFORGE_SESSION_SECRET:?set me}
-      - CIRCUITFORGE_JWT_SECRET=${CIRCUITFORGE_JWT_SECRET:?set me}
+      - CIRCUITFORGE_SESSION_SECRET=${CIRCUITFORGE_SESSION_SECRET:?set CIRCUITFORGE_SESSION_SECRET (openssl rand -hex 32)}
+      - CIRCUITFORGE_JWT_SECRET=${CIRCUITFORGE_JWT_SECRET:?set CIRCUITFORGE_JWT_SECRET (openssl rand -hex 32)}
+      - CIRCUITFORGE_ADMIN_PASSWORD=${CIRCUITFORGE_ADMIN_PASSWORD:-}
+      - PORT=5000
+    volumes:
+      - ./data:/opt/circuitforge/data
     depends_on:
       - api
 

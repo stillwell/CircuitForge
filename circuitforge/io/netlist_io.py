@@ -30,19 +30,15 @@ def write_ipc_d_356a(board, path):
         line = (f"317{n}{des}-{p}D{int(drill*1000):04d}PA00X{x_um:+07d}Y{y_um:+07d}{access}")
         lines.append(line)
 
+    netmap = board.pad_net_map() if hasattr(board, "pad_net_map") else {}
     for fpi in board.placements:
         for pad in fpi.footprint.pads:
-            net = pad.net
-            if net is None:
-                # try to look up via netlist
-                node = None
-                for n in board.netlist._nodes.values():
-                    if (fpi.ref, pad.name) in n.pins:
-                        node = n; break
-                net = node.name if node else None
-            emit(net, fpi.ref, pad.name,
-                 fpi.x + pad.x, fpi.y + pad.y,
-                 pad.layer, pad.drill_diameter)
+            net = pad.net or netmap.get((id(fpi), pad.name))
+            if hasattr(fpi, "pad_world"):
+                x, y = fpi.pad_world(pad)
+            else:
+                x, y = fpi.x + pad.x, fpi.y + pad.y
+            emit(net, fpi.ref, pad.name, x, y, pad.layer, pad.drill_diameter)
 
     for v in board.vias:
         emit(v.net, "VIA", "1", v.x, v.y, v.layer_to, v.drill)

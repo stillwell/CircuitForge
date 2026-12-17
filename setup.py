@@ -20,7 +20,7 @@ _long = open(_readme, encoding="utf-8").read() if os.path.exists(_readme) else "
 
 setup(
     name="circuitforge",
-    version="0.3.0",
+    version="0.4.0",
     description="Open-source EDA suite: schematic capture, SPICE simulation, PCB layout.",
     long_description=_long,
     long_description_content_type="text/markdown",
@@ -44,17 +44,22 @@ setup(
     package_data={
         "circuitforge": ["_resources/*.png", "libs/*.json",
                          "web/templates/*.html", "web/static/*",
-                         "web/static/vendor-icons/*.svg"],
+                         "web/static/vendor-icons/*.svg",
+                         "web/static/studio/*", "web/static/studio/**/*"],
     },
     install_requires=[
         "numpy>=1.21",
-        "scipy>=1.7",
-        "matplotlib>=3.5",
-        "pyparsing>=3.0",
     ],
     extras_require={
-        "gui": ["PyQt5>=5.15"],
-        "gui-pyside": ["PySide6>=6.4"],
+        # REST API + web portal (run_cloud.py / run_web.py)
+        "server": ["flask>=2.2", "flask-cors>=3.0", "gunicorn>=21.2"],
+        # Qt desktop GUI: exactly one binding per Python version
+        "gui": ['PyQt5>=5.15; python_version < "3.11"',
+                'PySide6>=6.4; python_version >= "3.11"',
+                "matplotlib>=3.5"],
+        "gui-pyqt5": ["PyQt5>=5.15", "matplotlib>=3.5"],
+        "gui-pyside": ["PySide6>=6.4", "matplotlib>=3.5"],
+        "qr": ["qrcode[pil]>=7.0"],
     },
     entry_points={
         "console_scripts": [

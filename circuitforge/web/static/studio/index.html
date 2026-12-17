@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CircuitForge Studio</title>
+  <meta name="description" content="CircuitForge Studio: draw a circuit and watch it run, with live voltages, moving current and an oscilloscope.">
+  <link rel="stylesheet" href="studio.css">
+</head>
+<body>
+  <header class="cf-top">
+    <div class="cf-brand"><span class="cf-logo" aria-hidden="true">&#9889;</span> CircuitForge <b>Studio</b></div>
+    <div class="cf-title" id="cf-title">Untitled circuit</div>
+    <nav class="cf-tools" aria-label="Toolbar">
+      <button id="cf-run" class="primary running" title="Run or pause (P)">&#10074;&#10074; Pause</button>
+      <button id="cf-step" title="Advance one time step">Step</button>
+      <button id="cf-reset" title="Reset time to zero and discharge everything">Reset</button>
+      <span class="cf-sep"></span>
+      <select id="cf-examples" title="Open an example circuit"><option value="">Examples&hellip;</option></select>
+      <button id="cf-new" title="New circuit">New</button>
+      <button id="cf-open" title="Open a saved circuit (.json)">Open</button>
+      <button id="cf-save" title="Save the circuit as a file (Ctrl+S)">Save</button>
+      <details class="cf-menu">
+        <summary title="Export">Export</summary>
+        <div>
+          <button id="cf-spice">SPICE netlist (.cir)</button>
+          <button id="cf-png">Picture (.png)</button>
+        </div>
+      </details>
+      <span class="cf-sep"></span>
+      <button id="cf-undo" title="Undo (Ctrl+Z)">&#8630;</button>
+      <button id="cf-redo" title="Redo (Ctrl+Y)">&#8631;</button>
+      <button id="cf-rotate" title="Rotate selection (R)">&#8635;</button>
+      <button id="cf-delete" title="Delete selection (Del)">&#10005;</button>
+      <button id="cf-fit" title="Fit circuit to window (0)">Fit</button>
+      <span class="cf-sep"></span>
+      <button id="cf-theme" title="Light or dark theme">&#9681;</button>
+      <button id="cf-help" title="Help and shortcuts">?</button>
+      <a class="cf-home" href="../../" title="Back to the CircuitForge portal">Portal</a>
+    </nav>
+  </header>
+
+  <aside class="cf-left" id="cf-palette" aria-label="Parts"></aside>
+
+  <main class="cf-main">
+    <div class="cf-stage">
+      <canvas id="cf-canvas" tabindex="0" aria-label="Circuit drawing area"></canvas>
+      <div id="cf-error" class="cf-error" role="alert" hidden></div>
+      <div id="cf-tip" class="cf-tip" hidden></div>
+      <div class="cf-hint" id="cf-hint"></div>
+    </div>
+    <section class="cf-scope-panel" aria-label="Oscilloscope">
+      <div class="cf-scope-bar">
+        <strong>Scope</strong>
+        <label>Time/div <input id="cf-tdiv" value="1 ms" size="7" spellcheck="false"></label>
+        <button id="cf-scope-clear" title="Remove all traces">Clear traces</button>
+        <span class="cf-muted">Tip: select a part, then press &ldquo;Scope V&rdquo; or &ldquo;Scope I&rdquo;.</span>
+      </div>
+      <canvas id="cf-scope"></canvas>
+    </section>
+  </main>
+
+  <aside class="cf-right">
+    <div id="cf-inspector" class="cf-inspector"></div>
+    <div class="cf-sim-settings">
+      <h2>Simulation</h2>
+      <label class="cf-field"><span>Speed: <em id="cf-speed-label">1 ms per second</em></span>
+        <input type="range" id="cf-speed" min="-6" max="0.5" step="0.05" value="-3"></label>
+      <label class="cf-field"><span>Current dots</span>
+        <input type="range" id="cf-curspeed" min="0" max="200" step="1" value="50"></label>
+      <label class="cf-field"><span>Max time step</span><input id="cf-timestep" value="5 &micro;s" spellcheck="false"></label>
+      <label class="cf-check"><input type="checkbox" id="cf-opt-showVoltage"> Voltage colours</label>
+      <label class="cf-check"><input type="checkbox" id="cf-opt-showCurrent"> Moving current</label>
+      <label class="cf-check"><input type="checkbox" id="cf-opt-showValues"> Part values</label>
+      <label class="cf-check"><input type="checkbox" id="cf-opt-iec"> IEC resistor symbols</label>
+    </div>
+  </aside>
+
+  <footer class="cf-status" id="cf-simtime">t = 0 s</footer>
+
+  <input type="file" id="cf-file" accept=".json,application/json" hidden>
+
+  <dialog id="cf-help-dialog" class="cf-dialog">
+    <h2>Using CircuitForge Studio</h2>
+    <div class="cf-help-cols">
+      <div>
+        <h3>Building</h3>
+        <ul>
+          <li>Pick a part on the left, then click to drop it or drag to set its size and direction.</li>
+          <li>Drag from any pin to draw a wire. Press <kbd>W</kbd> to draw wires anywhere.</li>
+          <li>Pins that touch are connected. A red ring marks a pin with nothing attached.</li>
+          <li>Drag a part to move it. Drag the end of a selected part to stretch it.</li>
+          <li>Double-click a part, or select it, to edit its values on the right. Values take units like <code>4k7</code>, <code>100n</code>, <code>2.2u</code>, <code>1meg</code>.</li>
+        </ul>
+        <h3>Running</h3>
+        <ul>
+          <li>Green is positive voltage, red is negative, and the yellow dots show current flowing.</li>
+          <li>Hover over any part for live readings. Click switches and logic inputs to flip them. Scroll over a potentiometer to turn it.</li>
+          <li>Add a part to the scope with <em>Scope V</em> or <em>Scope I</em>, or drop a scope probe.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Keys</h3>
+        <table>
+          <tr><td><kbd>P</kbd></td><td>Run / pause</td></tr>
+          <tr><td><kbd>R</kbd> / <kbd>F</kbd></td><td>Rotate / flip</td></tr>
+          <tr><td><kbd>Del</kbd></td><td>Delete</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></td><td>Undo / redo</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>V</kbd></td><td>Copy / paste</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save to a file</td></tr>
+          <tr><td><kbd>W</kbd></td><td>Wire mode</td></tr>
+          <tr><td><kbd>1</kbd>&ndash;<kbd>9</kbd></td><td>R, C, L, battery, ground, diode, NPN, op-amp, LED</td></tr>
+          <tr><td>Wheel</td><td>Zoom (or turn a potentiometer)</td></tr>
+          <tr><td>Right-drag / Space-drag</td><td>Pan</td></tr>
+          <tr><td><kbd>0</kbd></td><td>Fit to window</td></tr>
+          <tr><td><kbd>Esc</kbd></td><td>Stop placing, clear selection</td></tr>
+        </table>
+        <p class="cf-muted">Circuits save automatically in this browser. Use <em>Save</em> to keep a file. The simulator is part of CircuitForge (GPL-3.0-or-later); its design follows Paul Falstad's and Iain Sharp's CircuitJS1. See THIRD_PARTY_NOTICES.md.</p>
+      </div>
+    </div>
+    <form method="dialog"><button id="cf-help-close" class="primary">Close</button></form>
+  </dialog>
+
+  <script src="js/engine.js"></script>
+  <script src="js/elements.js"></script>
+  <script src="js/scope.js"></script>
+  <script src="js/examples.js"></script>
+  <script src="js/editor.js"></script>
+</body>
+</html>

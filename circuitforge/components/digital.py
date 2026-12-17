@@ -40,8 +40,7 @@ class _LogicGate(Component):
     def stamp(self, ctx):
         # Linear analysis: just clamp output to 0
         out = ctx.node(self.pins[-1].net)
-        if not hasattr(self, "_k") or self._k is None:
-            self._k = ctx.alloc_extra()
+        self._k = ctx.alloc_extra()
         ctx.stamp_voltage_source(out, None, 0.0, self._k)
 
     stamp_ac = stamp
@@ -53,8 +52,7 @@ class _LogicGate(Component):
 
     def stamp_transient(self, ctx, dt, prev):
         out = ctx.node(self.pins[-1].net)
-        if self._k is None:
-            self._k = ctx.alloc_extra()
+        self._k = ctx.alloc_extra()
         # Read input voltages from prev solution. (Approximate — uses previous step.)
         inputs = []
         for p in self.pins[:-1]:
@@ -135,14 +133,12 @@ class DFlipFlop(Component):
         return 2
 
     def stamp(self, ctx):
-        if self._k_q is None:
-            self._k_q = ctx.alloc_extra(); self._k_qn = ctx.alloc_extra()
+        self._k_q = ctx.alloc_extra(); self._k_qn = ctx.alloc_extra()
         ctx.stamp_voltage_source(ctx.node(self.pins[2].net), None, self.vss, self._k_q)
         ctx.stamp_voltage_source(ctx.node(self.pins[3].net), None, self.vdd, self._k_qn)
 
     def stamp_transient(self, ctx, dt, prev):
-        if self._k_q is None:
-            self._k_q = ctx.alloc_extra(); self._k_qn = ctx.alloc_extra()
+        self._k_q = ctx.alloc_extra(); self._k_qn = ctx.alloc_extra()
         di = ctx.node(self.pins[0].net); ci = ctx.node(self.pins[1].net)
         d_in = prev[di].real if di is not None else 0
         clk = prev[ci].real if ci is not None else 0

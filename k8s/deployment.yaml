@@ -1,5 +1,17 @@
 # Kubernetes manifests for CircuitForge.
 # Two deployments (api + web), a service, an ingress, and a PVC for /data.
+#
+# The secrets are NOT in this file. Create them before applying, e.g.:
+#
+#   kubectl create namespace circuitforge
+#   kubectl -n circuitforge create secret generic circuitforge-secrets \
+#     --from-literal=CIRCUITFORGE_JWT_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=CIRCUITFORGE_SESSION_SECRET="$(openssl rand -hex 32)"
+#
+# Pods stay in CreateContainerConfigError until the secret exists, and the
+# apps refuse to start with an empty or placeholder secret. Optionally add
+# CIRCUITFORGE_ADMIN_PASSWORD to the same secret for the first admin account;
+# otherwise a random password is printed once in the api pod's log.
 ---
 apiVersion: v1
 kind: Namespace
@@ -16,16 +28,6 @@ spec:
   resources:
     requests:
       storage: 1Gi
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: circuitforge-secrets
-  namespace: circuitforge
-type: Opaque
-stringData:
-  CIRCUITFORGE_JWT_SECRET: please-replace-me
-  CIRCUITFORGE_SESSION_SECRET: please-replace-me-too
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -55,6 +57,8 @@ spec:
               value: "8080"
             - name: CIRCUITFORGE_JWT_SECRET
               valueFrom: { secretKeyRef: { name: circuitforge-secrets, key: CIRCUITFORGE_JWT_SECRET } }
+            - name: CIRCUITFORGE_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: circuitforge-secrets, key: CIRCUITFORGE_ADMIN_PASSWORD, optional: true } }
           readinessProbe:
             httpGet: { path: /api/v1/health, port: 8080 }
             periodSeconds: 10
@@ -70,9 +74,13 @@ spec:
             capabilities: { drop: [ALL] }
           volumeMounts:
             - { name: data, mountPath: /opt/circuitforge/data }
+            # Gunicorn needs a writable temp dir (root filesystem is read-only)
+            - { name: tmp, mountPath: /tmp }
       volumes:
         - name: data
           persistentVolumeClaim: { claimName: circuitforge-data }
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -95,7 +103,7 @@ spec:
       containers:
         - name: web
           image: stillwell/circuitforge:latest
-          args: ["web", "--prod"]
+          args: ["web"]
           ports: [{ containerPort: 5000 }]
           env:
             - name: PORT
@@ -104,6 +112,8 @@ spec:
               valueFrom: { secretKeyRef: { name: circuitforge-secrets, key: CIRCUITFORGE_JWT_SECRET } }
             - name: CIRCUITFORGE_SESSION_SECRET
               valueFrom: { secretKeyRef: { name: circuitforge-secrets, key: CIRCUITFORGE_SESSION_SECRET } }
+            - name: CIRCUITFORGE_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: circuitforge-secrets, key: CIRCUITFORGE_ADMIN_PASSWORD, optional: true } }
           resources:
             limits: { cpu: "1",   memory: 512Mi }
             requests: { cpu: 50m, memory: 128Mi }
@@ -113,9 +123,13 @@ spec:
             capabilities: { drop: [ALL] }
           volumeMounts:
             - { name: data, mountPath: /opt/circuitforge/data }
+            # Gunicorn needs a writable temp dir (root filesystem is read-only)
+            - { name: tmp, mountPath: /tmp }
       volumes:
         - name: data
           persistentVolumeClaim: { claimName: circuitforge-data }
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

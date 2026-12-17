@@ -15,11 +15,13 @@
     </a>
     <nav>
       <a href="{{ url_for('index') }}">Simulator</a>
+      <a href="{{ url_for('studio') }}">Studio</a>
       <a href="{{ url_for('workbench') }}">Workbench</a>
       <a href="{{ url_for('library') }}">Library</a>
       <a href="{{ url_for('help_page') }}">Help</a>
       {% if session.user %}
         <span class="user">{{ session.user }} ({{ session.role }})</span>
+        <a href="{{ url_for('change_password') }}">Password</a>
         <a href="{{ url_for('logout') }}">Logout</a>
       {% endif %}
     </nav>

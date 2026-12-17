@@ -111,6 +111,42 @@ def read_kicad_sch(path):
 
 # ---------------- PCB -----------------------------------------------------
 
+def _net_table(board):
+    """Ordered list of every net name used on the board (index = KiCad id)."""
+    names = []
+
+    def add(n):
+        if n not in (None, "") and n not in names:
+            names.append(n)
+
+    if board.netlist is not None:
+        for n in board.netlist.nodes():
+            add(n.name)
+    if hasattr(board, "net_pads"):
+        for n in board.net_pads():
+            add(n)
+    for t in board.traces:
+        add(t.net)
+        for sgm in t.segments:
+            add(sgm.net)
+    for v in board.vias:
+        add(v.net)
+    for z in board.zones:
+        add(z.net)
+    return names
+
+
+def _pad_layers(fpi, pad):
+    if pad.is_through_hole or pad.layer in ("*.Cu", "F&B.Cu"):
+        return ["*.Cu", "*.Mask"]
+    side = (pad.layer or "F.Cu").split(".", 1)[0]
+    return [f"{side}.Cu", f"{side}.Paste", f"{side}.Mask"]
+
+
+_SHAPE_TO_KICAD = {"rounded": "roundrect"}
+_SHAPE_FROM_KICAD = {"roundrect": "rounded", "custom": "rect"}
+
+
 def write_kicad_pcb(board, path=None, title=None):
     """Serialize a Board to .kicad_pcb."""
     root = ["kicad_pcb", ["version", 20221018], ["generator", "circuitforge"]]
@@ -127,11 +163,22 @@ def write_kicad_pcb(board, path=None, title=None):
     root.append(["setup", ["pad_to_mask_clearance", 0.0]])
 
     # net listing
-    nets = ["net", 0, ""]
-    root.append(nets)
-    if board.netlist is not None:
-        for i, n in enumerate(board.netlist.non_ground_nodes(), start=1):
-            root.append(["net", i, n.name])
+    nets = _net_table(board)
+    ids = {n: i for i, n in enumerate(nets, start=1)}
+    root.append(["net", 0, ""])
+    for n in nets:
+        root.append(["net", ids[n], n])
+
+    def net_ref(name):
+        return ["net", ids[name], name] if name in ids else ["net", 0, ""]
+
+    netmap = board.pad_net_map() if hasattr(board, "pad_net_map") else {}
+
+    # board outline
+    for (x1, y1), (x2, y2) in zip(board.outline, board.outline[1:]):
+        root.append(["gr_line", ["start", float(x1), float(y1)],
+                     ["end", float(x2), float(y2)],
+                     ["layer", "Edge.Cuts"], ["width", 0.05]])
 
     # footprints
     for fpi in board.placements:
@@ -139,15 +186,24 @@ def write_kicad_pcb(board, path=None, title=None):
               ["layer", "F.Cu" if fpi.side == "top" else "B.Cu"],
               ["at", float(fpi.x), float(fpi.y), float(fpi.rotation)],
               ["tedit", hex(int(time.time()))],
-              ["tstamp", str(uuid.uuid4())]]
+              ["tstamp", str(uuid.uuid4())],
+              ["property", "Reference", fpi.ref],
+              ["property", "Value", str(fpi.value or "")]]
         for pad in fpi.footprint.pads:
             kind = "thru_hole" if pad.is_through_hole else "smd"
-            shape = pad.shape.value
-            fp.append(["pad", pad.name, kind, shape,
-                       ["at", float(pad.x), float(pad.y)],
-                       ["size", float(pad.width), float(pad.height)],
-                       ["layers", pad.layer]] +
-                      ([["drill", float(pad.drill_diameter)]] if pad.is_through_hole else []))
+            shape = _SHAPE_TO_KICAD.get(pad.shape.value, pad.shape.value)
+            # KiCad stores the pad's absolute orientation (pad + footprint)
+            angle = (float(pad.rotation or 0) + float(fpi.rotation or 0)) % 360
+            at = ["at", float(pad.x), float(pad.y)] + ([angle] if angle else [])
+            entry = ["pad", str(pad.name), kind, shape, at,
+                     ["size", float(pad.width), float(pad.height)],
+                     ["layers"] + _pad_layers(fpi, pad)]
+            if pad.is_through_hole:
+                entry.append(["drill", float(pad.drill_diameter)])
+            net = pad.net or netmap.get((id(fpi), pad.name))
+            if net in ids:
+                entry.append(net_ref(net))
+            fp.append(entry)
         root.append(fp)
 
     # traces
@@ -158,7 +214,7 @@ def write_kicad_pcb(board, path=None, title=None):
                          ["end",   float(s.x2), float(s.y2)],
                          ["width", float(s.width)],
                          ["layer", s.layer],
-                         ["net",   _net_id(board, s.net or t.net)]])
+                         ["net",   ids.get(s.net or t.net, 0)]])
 
     # vias
     for v in board.vias:
@@ -167,13 +223,13 @@ def write_kicad_pcb(board, path=None, title=None):
                      ["size", float(v.diameter)],
                      ["drill", float(v.drill)],
                      ["layers", v.layer_from, v.layer_to],
-                     ["net", _net_id(board, v.net)]])
+                     ["net", ids.get(v.net, 0)]])
 
     # zones
     for z in board.zones:
         zone = ["zone",
-                ["net", _net_id(board, z.net)],
-                ["net_name", z.net],
+                ["net", ids.get(z.net, 0)],
+                ["net_name", z.net or ""],
                 ["layer", z.layer],
                 ["clearance", float(z.clearance)],
                 ["min_thickness", float(z.min_thickness)]]
@@ -185,67 +241,165 @@ def write_kicad_pcb(board, path=None, title=None):
 
     text = dump_pretty(root)
     if path:
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write(text + "\n")
     return text
 
 
+def _children(node, key):
+    return [c for c in node if isinstance(c, list) and c and c[0] == key]
+
+
 def read_kicad_pcb(path):
-    """Parse a .kicad_pcb file. Returns a Board (partial — best-effort)."""
-    from circuitforge.pcb.editor import Board
+    """Parse a .kicad_pcb file. Returns a Board (partial — best-effort).
+
+    Reads footprints (reference, side, rotation, pads with shape, size,
+    absolute rotation, layers, drill and net), segments, vias, zones,
+    the net table and the Edge.Cuts outline.
+    """
+    from circuitforge.pcb.editor import Board, Placement
     from circuitforge.pcb.footprint import Footprint
     from circuitforge.pcb.pad import Pad, PadShape
 
-    with open(path) as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         root = parse(f.read())
+    if not isinstance(root, list) or not root or root[0] != "kicad_pcb":
+        raise ValueError("not a .kicad_pcb file")
     board = Board(copper_layers=2)
-    fp_lookup = {}
+
+    net_names = {}
+    for item in _children(root, "net"):
+        if len(item) >= 3 and item[2] != "":
+            net_names[item[1]] = str(item[2])
+
+    def net_of(node):
+        n = _find(node, "net", None)
+        if isinstance(n, list):           # (net 3 "VCC")
+            return str(n[1]) if len(n) > 1 and n[1] != "" else net_names.get(n[0])
+        if n in (None, 0, ""):
+            return None
+        return net_names.get(n, str(n) if not isinstance(n, int) else None)
+
+    def num(v, default=0.0):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return default
+
+    edge_pts = []
     for item in root[1:]:
         if not isinstance(item, list) or not item:
             continue
-        if item[0] == "footprint":
-            name = item[1] if len(item) > 1 else "unknown"
+        kind = item[0]
+        if kind in ("footprint", "module"):
+            name = str(item[1]) if len(item) > 1 else "unknown"
             fp = Footprint(name=name)
             at = _find(item, "at", [0, 0, 0])
-            x = float(at[0]) if len(at) > 0 else 0
-            y = float(at[1]) if len(at) > 1 else 0
-            rot = float(at[2]) if len(at) > 2 else 0
-            ref = _find_property(item, "Reference", "U?")
-            for sub in item[2:]:
-                if isinstance(sub, list) and sub[0] == "pad" and len(sub) >= 4:
-                    pname = str(sub[1])
-                    kind = sub[2]; shape_str = sub[3]
-                    pat = _find(sub, "at", [0, 0])
-                    psize = _find(sub, "size", [1, 1])
-                    drill = _find(sub, "drill", 0.0)
-                    try:
-                        shape = PadShape(shape_str)
-                    except ValueError:
-                        shape = PadShape.CIRCLE
-                    fp.pads.append(Pad(
-                        name=pname,
-                        x=float(pat[0]) if len(pat) > 0 else 0,
-                        y=float(pat[1]) if len(pat) > 1 else 0,
-                        width=float(psize[0]),
-                        height=float(psize[1]),
-                        shape=shape,
-                        drill_diameter=float(drill) if isinstance(drill, (int, float)) else 0.0,
-                    ))
-            board.footprint_library.register(fp)
-            board.place(ref, fp.name, x, y, rot)
-        elif item[0] == "segment":
+            at = at if isinstance(at, list) else [at]
+            x = num(at[0]) if len(at) > 0 else 0.0
+            y = num(at[1]) if len(at) > 1 else 0.0
+            rot = num(at[2]) if len(at) > 2 else 0.0
+            side = "bottom" if str(_find(item, "layer", "F.Cu")) == "B.Cu" else "top"
+            fp.layer = "B.Cu" if side == "bottom" else "F.Cu"
+            ref = _find_property(item, "Reference", None)
+            if ref is None:
+                for t in _children(item, "fp_text"):
+                    if len(t) >= 3 and t[1] == "reference":
+                        ref = t[2]
+                        break
+            value = _find_property(item, "Value", "")
+            for sub in _children(item, "pad"):
+                if len(sub) < 4:
+                    continue
+                pname = str(sub[1])
+                pkind = str(sub[2])
+                shape_str = _SHAPE_FROM_KICAD.get(str(sub[3]), str(sub[3]))
+                pat = _find(sub, "at", [0, 0])
+                pat = pat if isinstance(pat, list) else [pat]
+                psize = _find(sub, "size", [1, 1])
+                psize = psize if isinstance(psize, list) else [psize, psize]
+                drill = _find(sub, "drill", 0.0)
+                if isinstance(drill, list):       # (drill oval 1 2) / (drill 1 (offset ..))
+                    nums = [d for d in drill if isinstance(d, (int, float))]
+                    drill = nums[0] if nums else 0.0
+                try:
+                    shape = PadShape(shape_str)
+                except ValueError:
+                    shape = PadShape.RECT
+                layers_node = _find(sub, "layers", [])
+                layer_list = [str(l) for l in (layers_node if isinstance(layers_node, list)
+                                               else [layers_node])]
+                if pkind in ("thru_hole", "np_thru_hole") or "*.Cu" in layer_list \
+                        or ("F.Cu" in layer_list and "B.Cu" in layer_list):
+                    layer = "*.Cu"
+                elif "B.Cu" in layer_list:
+                    layer = "B.Cu"
+                else:
+                    layer = "F.Cu"
+                pad_abs = num(pat[2]) if len(pat) > 2 else rot
+                pad = Pad(
+                    name=pname,
+                    x=num(pat[0]) if len(pat) > 0 else 0.0,
+                    y=num(pat[1]) if len(pat) > 1 else 0.0,
+                    width=num(psize[0], 1.0),
+                    height=num(psize[1] if len(psize) > 1 else psize[0], 1.0),
+                    shape=shape,
+                    drill_diameter=num(drill) if pkind in ("thru_hole", "np_thru_hole") else 0.0,
+                    layer=layer,
+                    rotation=(pad_abs - rot) % 360,
+                    net=net_of(sub),
+                )
+                if pkind == "np_thru_hole":
+                    pad.plated = False
+                fp.pads.append(pad)
+            board.placements.append(Placement(ref=str(ref or "U?"), footprint=fp,
+                                              x=x, y=y, rotation=rot, side=side,
+                                              value=str(value)))
+        elif kind == "segment":
             start = _find(item, "start", [0, 0])
             end = _find(item, "end", [0, 0])
             width = _find(item, "width", 0.25)
             layer = _find(item, "layer", "F.Cu")
-            board.add_trace("", [(start[0], start[1], end[0], end[1])],
-                            layer=str(layer), width=float(width))
-        elif item[0] == "via":
+            t = board.add_trace(net_of(item) or "", [(num(start[0]), num(start[1]),
+                                                     num(end[0]), num(end[1]))],
+                                layer=str(layer), width=num(width, 0.25))
+            for sgm in t.segments:
+                sgm.layer = str(layer)
+                sgm.width = num(width, 0.25)
+        elif kind == "via":
             at = _find(item, "at", [0, 0])
             drill = _find(item, "drill", 0.3)
             size = _find(item, "size", 0.6)
-            board.add_via(float(at[0]), float(at[1]), drill=float(drill),
-                          diameter=float(size))
+            board.add_via(num(at[0]), num(at[1]), net=net_of(item),
+                          drill=num(drill, 0.3), diameter=num(size, 0.6))
+        elif kind == "zone":
+            pts = []
+            for poly in _children(item, "polygon"):
+                for ptsnode in _children(poly, "pts"):
+                    for xy in _children(ptsnode, "xy"):
+                        if len(xy) >= 3:
+                            pts.append((num(xy[1]), num(xy[2])))
+            layer = _find(item, "layer", "F.Cu")
+            name = _find(item, "net_name", None)
+            z = board.add_zone(net=str(name) if name not in (None, "") else net_of(item),
+                               layer=str(layer), polygon=pts)
+            z.clearance = num(_find(item, "clearance", z.clearance), z.clearance)
+        elif kind in ("gr_line", "gr_rect", "gr_poly") and \
+                str(_find(item, "layer", "")) == "Edge.Cuts":
+            for key in ("start", "end"):
+                p = _find(item, key, None)
+                if isinstance(p, list) and len(p) >= 2:
+                    edge_pts.append((num(p[0]), num(p[1])))
+            for ptsnode in _children(item, "pts"):
+                for xy in _children(ptsnode, "xy"):
+                    if len(xy) >= 3:
+                        edge_pts.append((num(xy[1]), num(xy[2])))
+    if edge_pts:
+        x0 = min(p[0] for p in edge_pts); x1 = max(p[0] for p in edge_pts)
+        y0 = min(p[1] for p in edge_pts); y1 = max(p[1] for p in edge_pts)
+        if x1 > x0 and y1 > y0:
+            board.outline = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+            board.width, board.height = x1, y1
     return board
 
 

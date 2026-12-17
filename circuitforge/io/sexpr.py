@@ -14,11 +14,18 @@ class SExprError(ValueError):
 _TOKEN_RE = re.compile(r'\s+|\(|\)|"(?:[^"\\]|\\.)*"|[^\s()]+')
 
 
-def parse(text):
-    """Parse text into a nested list. Returns the first top-level form."""
-    tokens = []
+def parse(text, max_depth=10_000):
+    """Parse text into a nested list. Returns the first top-level form.
+
+    Iterative (no recursion), so deeply nested input cannot raise
+    RecursionError; nesting deeper than `max_depth` raises SExprError.
+    """
+    stack = []
+    result = None
+    have_result = False
     pos = 0
-    while pos < len(text):
+    n = len(text)
+    while pos < n:
         m = _TOKEN_RE.match(text, pos)
         if not m:
             raise SExprError(f"unparseable at offset {pos}")
@@ -26,45 +33,44 @@ def parse(text):
         pos = m.end()
         if tok.isspace():
             continue
-        tokens.append(tok)
-
-    def _parse(it):
-        try:
-            tok = next(it)
-        except StopIteration:
-            raise SExprError("unexpected EOF")
+        if have_result:
+            break                       # only the first top-level form
         if tok == "(":
-            out = []
-            while True:
-                try:
-                    tok = next(it)
-                except StopIteration:
-                    raise SExprError("missing closing paren")
-                if tok == ")":
-                    return out
-                if tok == "(":
-                    # rewind effectively
-                    out.append(_parse(_chain([tok], it)))
-                else:
-                    out.append(_decode(tok))
+            if len(stack) >= max_depth:
+                raise SExprError("nesting too deep")
+            stack.append([])
         elif tok == ")":
-            raise SExprError("unexpected closing paren")
+            if not stack:
+                raise SExprError("unexpected closing paren")
+            done = stack.pop()
+            if stack:
+                stack[-1].append(done)
+            else:
+                result, have_result = done, True
         else:
-            return _decode(tok)
+            atom = _decode(tok)
+            if stack:
+                stack[-1].append(atom)
+            else:
+                result, have_result = atom, True
+    if stack:
+        raise SExprError("missing closing paren")
+    if not have_result:
+        raise SExprError("unexpected EOF")
+    return result
 
-    return _parse(iter(tokens))
+
+_ESCAPE_RE = re.compile(r'\\(["\\])')
 
 
-def _chain(prefix, it):
-    for x in prefix:
-        yield x
-    for x in it:
-        yield x
+def _unescape(body):
+    """Undo only \\" and \\\\ escapes; everything else (UTF-8 included) is kept."""
+    return _ESCAPE_RE.sub(lambda m: m.group(1), body)
 
 
 def _decode(tok):
-    if tok.startswith('"') and tok.endswith('"'):
-        return tok[1:-1].encode().decode("unicode_escape")
+    if len(tok) >= 2 and tok.startswith('"') and tok.endswith('"'):
+        return _unescape(tok[1:-1])
     try:
         return int(tok)
     except ValueError:

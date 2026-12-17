@@ -33,10 +33,18 @@
      at <code>/api/v1/</code>. See the <code>README.md</code> for the endpoint
      index and authentication flow.</p>
 
-  <h2>Default credentials</h2>
-  <p>The first run creates an <code>admin</code> account with password
-     <code>admin</code>. Replace it immediately by
-     <code>POST /api/v1/auth/register</code> as the admin user.</p>
+  <h2>First sign-in</h2>
+  <p>The first run creates an <code>admin</code> account. Its password is taken
+     from the <code>CIRCUITFORGE_ADMIN_PASSWORD</code> environment variable, or
+     generated at random and printed once in the server log. A generated password
+     must be changed at first sign-in (Password, in the menu). There is no
+     built-in default password.</p>
+
+  <h2>Studio (live simulator)</h2>
+  <p><a href="{{ url_for('studio') }}">Studio</a> is an interactive circuit simulator
+     that runs in the browser: draw a circuit, press Run and watch voltages, moving
+     current and the oscilloscope update live. Open the Examples menu to start, or press
+     <kbd>?</kbd> inside Studio for the shortcuts.</p>
 
   <h2>License &amp; support</h2>
   <p>CircuitForge is licensed under the
